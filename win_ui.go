@@ -20,7 +20,8 @@ var (
 	gdi32    = syscall.NewLazyDLL("gdi32.dll")
 	uxtheme  = syscall.NewLazyDLL("uxtheme.dll")
 
-	pGetKeyState         = user32.NewProc("GetKeyState")
+	pGetKeyState          = user32.NewProc("GetKeyState")
+	pGetDoubleClickTime   = user32.NewProc("GetDoubleClickTime")
 	pGetModuleHandleW    = kernel32.NewProc("GetModuleHandleW")
 	pGlobalAlloc         = kernel32.NewProc("GlobalAlloc")
 	pGlobalFree          = kernel32.NewProc("GlobalFree")
@@ -562,10 +563,14 @@ func mouseHookProc(nCode int32, wParam, lParam uintptr) uintptr {
 			}
 			dx := abs32(info.Pt.X - globalUI.downPt.X)
 			dy := abs32(info.Pt.Y - globalUI.downPt.Y)
-			dragged := (dx > 14 && dy < 240) || dy > 16
-			dblClick := info.Time-globalUI.lastUpMs < 280 &&
-				abs32(info.Pt.X-globalUI.lastUpPt.X) <= 3 &&
-				abs32(info.Pt.Y-globalUI.lastUpPt.Y) <= 3
+			dragged := (dx > 8 && dy < 240) || dy > 10
+			dblMs := uint32(500)
+			if d, _, _ := pGetDoubleClickTime.Call(); d >= 300 && d <= 550 {
+				dblMs = uint32(d)
+			}
+			dblClick := info.Time-globalUI.lastUpMs <= dblMs &&
+				abs32(info.Pt.X-globalUI.lastUpPt.X) <= 4 &&
+				abs32(info.Pt.Y-globalUI.lastUpPt.Y) <= 4
 			globalUI.lastUpPt = info.Pt
 			globalUI.lastUpMs = info.Time
 			if dragged || dblClick {
@@ -587,9 +592,6 @@ func badgeWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr 
 	case wmMouseActivate:
 		return 3
 	case wmLButtonUp:
-		if globalUI != nil {
-			pPostMessageW.Call(globalUI.mainHwnd, wmBadgeClick, 0, 0)
-		}
 		return 0
 	case wmPaint:
 		var ps paintStruct
@@ -780,23 +782,26 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 				if !isDrag && proc == "telegram.exe" {
 					return
 				}
-				hasText, supported := checkUIASelection(pt)
-				if supported {
-					if hasText {
-						pPostMessageW.Call(hwnd, wmShowBadge, uintptr(pt.X), uintptr(pt.Y))
-						return
-					}
-					if isDrag {
-						// Electron/Chromium controls sometimes commit UIA selection slightly after mouse-up.
-						time.Sleep(70 * time.Millisecond)
-						if hasText2, _ := checkUIASelection(pt); hasText2 {
-							pPostMessageW.Call(hwnd, wmShowBadge, uintptr(pt.X), uintptr(pt.Y))
-						}
-					}
+				info := inspectUIASelection(pt, proc)
+				if info.HasText {
+					pPostMessageW.Call(hwnd, wmShowBadge, uintptr(pt.X), uintptr(pt.Y))
 					return
 				}
 				if isDrag {
+					if info.NonTextControl {
+						return
+					}
+					// In Firefox/Chromium contenteditable (e.g. X.com, Electron) UIA GetSelection can report empty
+					// even while text is highlighted; show badge for real drag outside UI chrome controls.
 					pPostMessageW.Call(hwnd, wmShowBadge, uintptr(pt.X), uintptr(pt.Y))
+					return
+				}
+				if info.TextLikeTarget && !info.NonTextControl {
+					time.Sleep(60 * time.Millisecond)
+					info2 := inspectUIASelection(pt, proc)
+					if info2.HasText || info2.TextLikeTarget {
+						pPostMessageW.Call(hwnd, wmShowBadge, uintptr(pt.X), uintptr(pt.Y))
+					}
 				}
 			}()
 		}
@@ -832,6 +837,9 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		return 0
 	case wmBadgeClick:
 		if globalUI != nil {
+			if vis, _, _ := pIsWindowVisible.Call(globalUI.badgeHwnd); vis == 0 {
+				return 0
+			}
 			pKillTimer.Call(hwnd, idTimerHideBadge)
 			pShowWindow.Call(globalUI.badgeHwnd, swHide)
 			globalUI.handleTranslateHotkey()
@@ -967,7 +975,7 @@ func (ui *appUI) handleTranslateHotkey() {
 	seqBefore, _, _ := pGetClipboardSeqNo.Call()
 	simulateCopy()
 	copied := false
-	for i := 0; i < 20; i++ {
+	for i := 0; i < 25; i++ {
 		time.Sleep(15 * time.Millisecond)
 		seqNow, _, _ := pGetClipboardSeqNo.Call()
 		if seqNow != seqBefore {

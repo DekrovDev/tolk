@@ -93,10 +93,108 @@ func patternHasSelection(pattern uintptr) (hasText bool, ok bool) {
 	return false, true
 }
 
-// checkUIASelection returns (hasText, supported):
-// supported=true means the element implements UIA TextPattern and we definitively know if text is selected.
-// supported=false means the app/element doesn't expose UIA TextPattern.
-func checkUIASelection(pt point) (hasText bool, supported bool) {
+type uiaSelectionInfo struct {
+	HasText        bool
+	Supported      bool
+	NonTextControl bool
+	TextLikeTarget bool
+}
+
+func isNonTextControlType(ctrlType int32, procName string) bool {
+	switch ctrlType {
+	case 50000, // Button
+		50002, // CheckBox
+		50009, // Menu
+		50010, // MenuBar
+		50011, // MenuItem
+		50012, // ProgressBar
+		50013, // RadioButton
+		50014, // ScrollBar
+		50015, // Slider
+		50016, // Spinner
+		50019, // TabItem
+		50027, // Thumb
+		50037, // TitleBar
+		50038: // Separator
+		return true
+	case 50007, // ListItem
+		50008, // List
+		50024: // TreeItem
+		return procName == "explorer.exe"
+	}
+	return false
+}
+
+func elementTextPatternSelection(elem uintptr) (hasText bool, supported bool) {
+	const uiaTextPatternId = 10014
+	var pattern uintptr
+	if vtblCall(elem, 16, uiaTextPatternId, uintptr(unsafe.Pointer(&pattern))) == 0 && pattern != 0 {
+		has, ok := patternHasSelection(pattern)
+		comRelease(pattern)
+		return has, ok
+	}
+	return false, false
+}
+
+func checkElementHierarchySelection(startElem uintptr, walker uintptr, maxAncestors int) (hasText bool, supported bool) {
+	if has, ok := elementTextPatternSelection(startElem); ok {
+		supported = true
+		if has {
+			return true, true
+		}
+	}
+
+	// TextChildPattern (10029) links inline text nodes in browsers to their enclosing TextPattern container.
+	const uiaTextChildPatternId = 10029
+	var childPat uintptr
+	if vtblCall(startElem, 16, uiaTextChildPatternId, uintptr(unsafe.Pointer(&childPat))) == 0 && childPat != 0 {
+		var container uintptr
+		if vtblCall(childPat, 3, uintptr(unsafe.Pointer(&container))) == 0 && container != 0 { // get_TextContainer
+			if has, ok := elementTextPatternSelection(container); ok {
+				supported = true
+				if has {
+					comRelease(container)
+					comRelease(childPat)
+					return true, true
+				}
+			}
+			comRelease(container)
+		}
+		comRelease(childPat)
+	}
+
+	if walker == 0 || maxAncestors <= 0 {
+		return false, supported
+	}
+	cur := startElem
+	var ownCur bool
+	for depth := 0; depth < maxAncestors; depth++ {
+		var parent uintptr
+		if vtblCall(walker, 3, cur, uintptr(unsafe.Pointer(&parent))) != 0 || parent == 0 {
+			break
+		}
+		if ownCur {
+			comRelease(cur)
+		}
+		cur = parent
+		ownCur = true
+		if has, ok := elementTextPatternSelection(cur); ok {
+			supported = true
+			if has {
+				comRelease(cur)
+				return true, true
+			}
+		}
+	}
+	if ownCur {
+		comRelease(cur)
+	}
+	return false, supported
+}
+
+func inspectUIASelection(pt point, procName string) uiaSelectionInfo {
+	var out uiaSelectionInfo
+
 	// Pin goroutine to one OS thread for the entire COM/UIA call lifetime.
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -115,49 +213,57 @@ func checkUIASelection(pt point) (hasText bool, supported bool) {
 		uintptr(unsafe.Pointer(&uia)),
 	)
 	if hr != 0 || uia == 0 {
-		return false, false
+		return out
 	}
 	defer comRelease(uia)
 
-	const uiaTextPatternId = 10014
-	var anySupported bool
+	var walker uintptr
+	_ = vtblCall(uia, 14, uintptr(unsafe.Pointer(&walker))) // get_ControlViewWalker
+	if walker != 0 {
+		defer comRelease(walker)
+	}
 
 	// Try ElementFromPoint first (index 7).
 	var elem uintptr
 	ptPacked := uintptr(uint32(pt.X)) | (uintptr(uint32(pt.Y)) << 32)
 	if vtblCall(uia, 7, ptPacked, uintptr(unsafe.Pointer(&elem))) == 0 && elem != 0 {
 		defer comRelease(elem)
-		var pattern uintptr
-		if vtblCall(elem, 16, uiaTextPatternId, uintptr(unsafe.Pointer(&pattern))) == 0 && pattern != 0 {
-			has, ok := patternHasSelection(pattern)
-			comRelease(pattern)
-			if ok {
-				anySupported = true
-				if has {
-					return true, true
-				}
-			}
+		var ctrlType int32
+		if vtblCall(elem, 21, uintptr(unsafe.Pointer(&ctrlType))) == 0 { // get_CurrentControlType
+			out.NonTextControl = isNonTextControlType(ctrlType, procName)
+			out.TextLikeTarget = ctrlType == 50004 || ctrlType == 50020 || ctrlType == 50030
+		}
+		has, sup := checkElementHierarchySelection(elem, walker, 4)
+		if sup {
+			out.Supported = true
+		}
+		if has {
+			out.HasText = true
+			return out
 		}
 	}
 
-	// Fallback to GetFocusedElement (index 8) in case point hit a wrapper or child without selection.
+	// Fallback to GetFocusedElement (index 8) when cursor is on a wrapper or slightly outside the input.
 	var foc uintptr
 	if vtblCall(uia, 8, uintptr(unsafe.Pointer(&foc))) == 0 && foc != 0 {
 		defer comRelease(foc)
-		var pattern uintptr
-		if vtblCall(foc, 16, uiaTextPatternId, uintptr(unsafe.Pointer(&pattern))) == 0 && pattern != 0 {
-			has, ok := patternHasSelection(pattern)
-			comRelease(pattern)
-			if ok {
-				anySupported = true
-				if has {
-					return true, true
-				}
-			}
+		has, sup := checkElementHierarchySelection(foc, walker, 2)
+		if sup {
+			out.Supported = true
+		}
+		if has {
+			out.HasText = true
+			return out
 		}
 	}
 
-	return false, anySupported
+	return out
+}
+
+// checkUIASelection returns (hasText, supported) for UI Automation TextPattern selection.
+func checkUIASelection(pt point) (hasText bool, supported bool) {
+	info := inspectUIASelection(pt, "")
+	return info.HasText, info.Supported
 }
 
 func foregroundProcessName() string {

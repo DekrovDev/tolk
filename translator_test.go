@@ -115,7 +115,18 @@ func TestTranslateLibreAndLingva(t *testing.T) {
 func TestUIASelectionSafe(t *testing.T) {
 	// Smoke test: must not panic or crash when querying UI Automation & foreground process.
 	_, _ = checkUIASelection(point{X: 100, Y: 100})
+	_ = inspectUIASelection(point{X: 100, Y: 100}, "firefox.exe")
 	_ = foregroundProcessName()
+
+	if !isNonTextControlType(50014, "firefox.exe") || !isNonTextControlType(50000, "chrome.exe") {
+		t.Fatalf("expected scrollbar and button to be non-text controls")
+	}
+	if !isNonTextControlType(50007, "explorer.exe") || isNonTextControlType(50007, "firefox.exe") {
+		t.Fatalf("expected explorer ListItem to be ignored only in explorer.exe")
+	}
+	if isNonTextControlType(50030, "firefox.exe") || isNonTextControlType(50004, "firefox.exe") {
+		t.Fatalf("expected Document and Edit to allow selection badge")
+	}
 }
 
 func TestConfigCommentsAndDisabledHotkey(t *testing.T) {
