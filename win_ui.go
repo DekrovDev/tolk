@@ -4,6 +4,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -63,6 +64,7 @@ var (
 	pLoadIconW           = user32.NewProc("LoadIconW")
 	pLoadCursorW         = user32.NewProc("LoadCursorW")
 	pGetCursorPos        = user32.NewProc("GetCursorPos")
+	pGetCursorInfo       = user32.NewProc("GetCursorInfo")
 	pGetSystemMetrics    = user32.NewProc("GetSystemMetrics")
 	pMoveWindow          = user32.NewProc("MoveWindow")
 	pSendMessageW        = user32.NewProc("SendMessageW")
@@ -145,6 +147,7 @@ const (
 	wmBadgeClick    = wmUser + 4
 	wmTranslateDone = wmUser + 5
 	wmCheckSel      = wmUser + 6
+	wmCopyReady     = wmUser + 7
 
 	htCaption = 2
 
@@ -182,6 +185,7 @@ const (
 	idMenuConfig      = 201
 	idMenuExit        = 202
 	idMenuAllLangs    = 203
+	idMenuRestart     = 204
 	idMenuLangBase    = 300
 	idMenuProvBase    = 400
 	mfPopup           = 0x0010
@@ -314,6 +318,13 @@ type notifyIconDataW struct {
 	DwInfoFlags      uint32
 	GuidItem         [16]byte
 	HBalloonIcon     uintptr
+}
+
+type cursorInfo struct {
+	CbSize      uint32
+	Flags       uint32
+	HCursor     uintptr
+	PtScreenPos point
 }
 
 type monitorInfo struct {
@@ -485,17 +496,21 @@ type appUI struct {
 	shownLang     string
 	filteredLang  []LangOption
 	downPt        point
+	downIBeam     bool
 	lastUpPt      point
 	lastUpMs      uint32
 	downOnBdg     bool
-	mu            sync.Mutex
-	pendingTitle  string
-	pendingBody   string
+	mu               sync.Mutex
+	pendingTitle     string
+	pendingBody      string
 	pendingCopy      bool
+	pendingSrc       string
 	translatingID    uint64
 	wmTaskbarCreated uint32
 	trayIcon         uintptr
+	ibeamCursor      uintptr
 	trayRetryCount   int
+	mutexHandle      uintptr
 }
 
 var globalUI *appUI
@@ -533,6 +548,35 @@ func isDraggingWindowOrMenu() bool {
 	return (gti.Flags & 0x1E) != 0
 }
 
+func (ui *appUI) isIBeamCursor() bool {
+	if ui == nil || ui.ibeamCursor == 0 {
+		return false
+	}
+	var ci cursorInfo
+	ci.CbSize = uint32(unsafe.Sizeof(ci))
+	ok, _, _ := pGetCursorInfo.Call(uintptr(unsafe.Pointer(&ci)))
+	if ok == 0 || ci.Flags == 0 {
+		return false
+	}
+	return ci.HCursor == ui.ibeamCursor
+}
+
+func shouldShowSelectionBadge(isDrag, hadIBeam bool, initial, retried uiaSelectionInfo) bool {
+	if initial.HasText || retried.HasText {
+		return true
+	}
+	if initial.NonTextControl || retried.NonTextControl {
+		return false
+	}
+	if isDrag {
+		// Allow drag fallback only when the pointer used a text I-beam cursor,
+		// avoiding false positives on empty backgrounds, images, games, or canvas drags.
+		return hadIBeam
+	}
+	// Double-click fallback for Edit/Text/Document controls when UIA GetSelection lags/omits text.
+	return hadIBeam && (initial.TextLikeTarget || retried.TextLikeTarget)
+}
+
 func mouseHookProc(nCode int32, wParam, lParam uintptr) uintptr {
 	if nCode >= 0 && (wParam == wmLButtonDown || wParam == wmLButtonUp) && globalUI != nil && lParam != 0 {
 		fg, _, _ := pGetForegroundWindow.Call()
@@ -548,6 +592,7 @@ func mouseHookProc(nCode int32, wParam, lParam uintptr) uintptr {
 			} else {
 				globalUI.downOnBdg = false
 				globalUI.downPt = info.Pt
+				globalUI.downIBeam = globalUI.isIBeamCursor()
 				pPostMessageW.Call(globalUI.mainHwnd, wmHideBadge, 0, 0)
 			}
 		case wmLButtonUp:
@@ -563,7 +608,7 @@ func mouseHookProc(nCode int32, wParam, lParam uintptr) uintptr {
 			}
 			dx := abs32(info.Pt.X - globalUI.downPt.X)
 			dy := abs32(info.Pt.Y - globalUI.downPt.Y)
-			dragged := (dx > 8 && dy < 240) || dy > 10
+			dragged := (dx > 14 && dy < 220) || dy > 16
 			dblMs := uint32(500)
 			if d, _, _ := pGetDoubleClickTime.Call(); d >= 300 && d <= 550 {
 				dblMs = uint32(d)
@@ -574,12 +619,15 @@ func mouseHookProc(nCode int32, wParam, lParam uintptr) uintptr {
 			globalUI.lastUpPt = info.Pt
 			globalUI.lastUpMs = info.Time
 			if dragged || dblClick {
-				isDrag := uintptr(0)
+				var flags uintptr
 				if dragged {
-					isDrag = 1
+					flags |= 1
+				}
+				if globalUI.downIBeam || globalUI.isIBeamCursor() {
+					flags |= 2
 				}
 				packedPt := uintptr(uint32(info.Pt.X)) | (uintptr(uint32(info.Pt.Y)) << 32)
-				pPostMessageW.Call(globalUI.mainHwnd, wmCheckSel, isDrag, packedPt)
+				pPostMessageW.Call(globalUI.mainHwnd, wmCheckSel, flags, packedPt)
 			}
 		}
 	}
@@ -773,7 +821,8 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		return 0
 	case wmCheckSel:
 		if globalUI != nil {
-			isDrag := wParam != 0
+			isDrag := (wParam & 1) != 0
+			hadIBeam := (wParam & 2) != 0
 			pt := point{X: int32(uint32(lParam & 0xFFFFFFFF)), Y: int32(uint32((lParam >> 32) & 0xFFFFFFFF))}
 			go func() {
 				// Small delay lets target app finalize selection state after mouse up
@@ -787,21 +836,13 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 					pPostMessageW.Call(hwnd, wmShowBadge, uintptr(pt.X), uintptr(pt.Y))
 					return
 				}
-				if isDrag {
-					if info.NonTextControl {
-						return
-					}
-					// In Firefox/Chromium contenteditable (e.g. X.com, Electron) UIA GetSelection can report empty
-					// even while text is highlighted; show badge for real drag outside UI chrome controls.
-					pPostMessageW.Call(hwnd, wmShowBadge, uintptr(pt.X), uintptr(pt.Y))
-					return
-				}
-				if info.TextLikeTarget && !info.NonTextControl {
+				var info2 uiaSelectionInfo
+				if !info.NonTextControl && (isDrag || (hadIBeam && info.TextLikeTarget)) {
 					time.Sleep(60 * time.Millisecond)
-					info2 := inspectUIASelection(pt, proc)
-					if info2.HasText || info2.TextLikeTarget {
-						pPostMessageW.Call(hwnd, wmShowBadge, uintptr(pt.X), uintptr(pt.Y))
-					}
+					info2 = inspectUIASelection(pt, proc)
+				}
+				if shouldShowSelectionBadge(isDrag, hadIBeam, info, info2) {
+					pPostMessageW.Call(hwnd, wmShowBadge, uintptr(pt.X), uintptr(pt.Y))
 				}
 			}()
 		}
@@ -859,6 +900,18 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			globalUI.showPopup(title, body)
 		}
 		return 0
+	case wmCopyReady:
+		if globalUI != nil {
+			globalUI.mu.Lock()
+			src := globalUI.pendingSrc
+			globalUI.pendingSrc = ""
+			globalUI.mu.Unlock()
+			if src != "" {
+				globalUI.lastSource = src
+				globalUI.translateAndShow(src)
+			}
+		}
+		return 0
 	case wmTimer:
 		if globalUI != nil {
 			switch wParam {
@@ -883,6 +936,10 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		case idMenuAllLangs:
 			if globalUI != nil {
 				globalUI.openLangPicker()
+			}
+		case idMenuRestart:
+			if globalUI != nil {
+				globalUI.restartSelf()
 			}
 		case idMenuExit:
 			pDestroyWindow.Call(hwnd)
@@ -932,6 +989,7 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 
 			pAppendMenuW.Call(menu, mfSeparator, 0, 0)
 			pAppendMenuW.Call(menu, 0, idMenuConfig, uintptr(unsafe.Pointer(utf16Ptr("Open config.json"))))
+			pAppendMenuW.Call(menu, 0, idMenuRestart, uintptr(unsafe.Pointer(utf16Ptr("Restart Tolk"))))
 			pAppendMenuW.Call(menu, 0, idMenuExit, uintptr(unsafe.Pointer(utf16Ptr("Exit Tolk"))))
 			pSetForegroundWindow.Call(hwnd)
 			pTrackPopupMenu.Call(menu, 0, uintptr(pt.X), uintptr(pt.Y), 0, hwnd, 0)
@@ -942,6 +1000,7 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		if globalUI != nil {
 			if globalUI.mouseHook != 0 {
 				pUnhookWindowsHookEx.Call(globalUI.mouseHook)
+				globalUI.mouseHook = 0
 			}
 			if !isHotkeyDisabled(globalUI.cfg.Hotkey) {
 				pUnregisterHotKey.Call(hwnd, idHotkeyTranslate)
@@ -953,6 +1012,7 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			}
 			if globalUI.trayIcon != 0 {
 				pDestroyIcon.Call(globalUI.trayIcon)
+				globalUI.trayIcon = 0
 			}
 		}
 		var nid notifyIconDataW
@@ -967,6 +1027,38 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	return ret
 }
 
+func (ui *appUI) restartSelf() {
+	exe, err := os.Executable()
+	if err != nil {
+		showFatalErrorBox("Tolk", fmt.Sprintf("Could not locate executable: %v", err))
+		return
+	}
+	if ui.mouseHook != 0 {
+		pUnhookWindowsHookEx.Call(ui.mouseHook)
+		ui.mouseHook = 0
+	}
+	if !isHotkeyDisabled(ui.cfg.Hotkey) {
+		pUnregisterHotKey.Call(ui.mainHwnd, idHotkeyTranslate)
+	}
+	var nid notifyIconDataW
+	nid.CbSize = uint32(unsafe.Sizeof(nid))
+	nid.Hwnd = ui.mainHwnd
+	nid.UID = 1
+	pShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
+
+	// Release single-instance mutex before launching the replacement process so it never hits ERROR_ALREADY_EXISTS.
+	if ui.mutexHandle != 0 {
+		pCloseHandle.Call(ui.mutexHandle)
+		ui.mutexHandle = 0
+	}
+	if err := exec.Command(exe).Start(); err != nil {
+		showFatalErrorBox("Tolk", fmt.Sprintf("Could not restart Tolk: %v", err))
+		pDestroyWindow.Call(ui.mainHwnd)
+		return
+	}
+	pDestroyWindow.Call(ui.mainHwnd)
+}
+
 func (ui *appUI) handleTranslateHotkey() {
 	cfg, _, err := loadOrCreateConfig()
 	if err == nil {
@@ -974,24 +1066,30 @@ func (ui *appUI) handleTranslateHotkey() {
 	}
 	seqBefore, _, _ := pGetClipboardSeqNo.Call()
 	simulateCopy()
-	copied := false
-	for i := 0; i < 25; i++ {
-		time.Sleep(15 * time.Millisecond)
-		seqNow, _, _ := pGetClipboardSeqNo.Call()
-		if seqNow != seqBefore {
-			copied = true
-			break
+	hwnd := ui.mainHwnd
+	// Poll clipboard off the UI thread so the WH_MOUSE_LL hook thread stays responsive.
+	go func() {
+		copied := false
+		for i := 0; i < 25; i++ {
+			time.Sleep(15 * time.Millisecond)
+			seqNow, _, _ := pGetClipboardSeqNo.Call()
+			if seqNow != seqBefore {
+				copied = true
+				break
+			}
 		}
-	}
-	if !copied {
-		return
-	}
-	src := strings.TrimSpace(getClipboardText())
-	if src == "" {
-		return
-	}
-	ui.lastSource = src
-	ui.translateAndShow(src)
+		if !copied {
+			return
+		}
+		src := strings.TrimSpace(getClipboardText())
+		if src == "" {
+			return
+		}
+		ui.mu.Lock()
+		ui.pendingSrc = src
+		ui.mu.Unlock()
+		pPostMessageW.Call(hwnd, wmCopyReady, 0, 0)
+	}()
 }
 
 func (ui *appUI) translateAndShow(src string) {
@@ -1368,7 +1466,14 @@ func runTrayApp(cfg Config, cfgPath string) error {
 
 	mutexHandle, _, mutexErr := pCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(utf16Ptr("Local\\TolkTranslatorMutex"))))
 	if mutexHandle != 0 {
-		defer pCloseHandle.Call(mutexHandle)
+		defer func() {
+			if globalUI != nil && globalUI.mutexHandle != 0 {
+				pCloseHandle.Call(globalUI.mutexHandle)
+				globalUI.mutexHandle = 0
+			} else if globalUI == nil && mutexHandle != 0 {
+				pCloseHandle.Call(mutexHandle)
+			}
+		}()
 		if errno, ok := mutexErr.(syscall.Errno); ok && errno == 183 {
 			return nil
 		}
@@ -1381,6 +1486,7 @@ func runTrayApp(cfg Config, cfgPath string) error {
 	}
 	hCursor, _, _ := pLoadCursorW.Call(0, 32512)
 	hHandCursor, _, _ := pLoadCursorW.Call(0, 32649)
+	hIBeamCursor, _, _ := pLoadCursorW.Call(0, 32513)
 	clsName := utf16Ptr("TolkWindow")
 	badgeCls := utf16Ptr("TolkBadge")
 	langCls := utf16Ptr("TolkLangPicker")
@@ -1526,6 +1632,8 @@ func runTrayApp(cfg Config, cfgPath string) error {
 		mouseHook:        hook,
 		wmTaskbarCreated: uint32(wmTaskbarCreated),
 		trayIcon:         hIcon,
+		ibeamCursor:      hIBeamCursor,
+		mutexHandle:      mutexHandle,
 	}
 
 	if !isHotkeyDisabled(cfg.Hotkey) {

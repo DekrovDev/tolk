@@ -127,6 +127,25 @@ func TestUIASelectionSafe(t *testing.T) {
 	if isNonTextControlType(50030, "firefox.exe") || isNonTextControlType(50004, "firefox.exe") {
 		t.Fatalf("expected Document and Edit to allow selection badge")
 	}
+
+	if shouldShowSelectionBadge(true, false, uiaSelectionInfo{}, uiaSelectionInfo{}) {
+		t.Fatalf("expected drag without I-beam or UIA text to NOT show badge")
+	}
+	if !shouldShowSelectionBadge(true, true, uiaSelectionInfo{Supported: true}, uiaSelectionInfo{Supported: true}) {
+		t.Fatalf("expected drag with I-beam to show badge even when UIA selection is empty")
+	}
+	if !shouldShowSelectionBadge(true, false, uiaSelectionInfo{HasText: true, Supported: true}, uiaSelectionInfo{}) {
+		t.Fatalf("expected UIA-confirmed selection to show badge regardless of cursor")
+	}
+	if shouldShowSelectionBadge(true, true, uiaSelectionInfo{NonTextControl: true}, uiaSelectionInfo{}) {
+		t.Fatalf("expected non-text control to suppress badge")
+	}
+	if shouldShowSelectionBadge(false, false, uiaSelectionInfo{TextLikeTarget: true}, uiaSelectionInfo{TextLikeTarget: true}) {
+		t.Fatalf("expected double-click without I-beam or UIA text to suppress badge")
+	}
+	if !shouldShowSelectionBadge(false, true, uiaSelectionInfo{TextLikeTarget: true}, uiaSelectionInfo{TextLikeTarget: true}) {
+		t.Fatalf("expected double-click with I-beam on text-like target to show badge")
+	}
 }
 
 func TestConfigCommentsAndDisabledHotkey(t *testing.T) {
