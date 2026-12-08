@@ -79,6 +79,7 @@ var (
 	pUnhookWindowsHookEx = user32.NewProc("UnhookWindowsHookEx")
 	pCallNextHookEx      = user32.NewProc("CallNextHookEx")
 	pGetWindowRect       = user32.NewProc("GetWindowRect")
+	pGetClientRect       = user32.NewProc("GetClientRect")
 	pIsWindowVisible     = user32.NewProc("IsWindowVisible")
 	pSetTimer            = user32.NewProc("SetTimer")
 	pKillTimer           = user32.NewProc("KillTimer")
@@ -108,6 +109,8 @@ var (
 	pSetWindowRgn        = user32.NewProc("SetWindowRgn")
 	pCreatePen           = gdi32.NewProc("CreatePen")
 	pRoundRect           = gdi32.NewProc("RoundRect")
+	pMoveToEx            = gdi32.NewProc("MoveToEx")
+	pLineTo              = gdi32.NewProc("LineTo")
 )
 
 const (
@@ -123,13 +126,16 @@ const (
 	whMouseLL = 14
 
 	wmDestroy       = 0x0002
+	wmSize          = 0x0005
 	wmActivate      = 0x0006
 	wmPaint         = 0x000F
 	wmClose         = 0x0010
 	wmMouseActivate = 0x0021
+	wmGetMinMaxInfo = 0x0024
 	wmDrawItem      = 0x002B
 	wmMeasureItem   = 0x002C
 	wmSetFont       = 0x0030
+	wmNcHitTest     = 0x0084
 	wmNcLButtonDown = 0x00A1
 	wmCommand       = 0x0111
 	wmTimer         = 0x0113
@@ -149,7 +155,21 @@ const (
 	wmCheckSel      = wmUser + 6
 	wmCopyReady     = wmUser + 7
 
-	htCaption = 2
+	htCaption     = 2
+	htLeft        = 10
+	htRight       = 11
+	htTop         = 12
+	htTopLeft     = 13
+	htTopRight    = 14
+	htBottom      = 15
+	htBottomLeft  = 16
+	htBottomRight = 17
+
+	defaultPopupW = 480
+	defaultPopupH = 256
+	minPopupW     = 360
+	minPopupH     = 180
+	resizeGripPx  = 8
 
 	wsPopup        = 0x80000000
 	wsChild        = 0x40000000
@@ -219,11 +239,45 @@ var trayLangs = []string{"RU", "EN-US", "UK", "DE", "PL", "ES", "FR", "IT", "JA"
 var trayProviders = []string{"deepl", "google", "openai", "libre", "mymemory", "lingva"}
 
 var (
-	rectBtnGo   = rect{164, 12, 220, 44}
-	rectBtnLang = rect{228, 12, 370, 44}
-	rectBtnCopy = rect{378, 12, 464, 44}
-	rectBtnSel  = rect{216, 274, 306, 306}
+	rectBtnSel = rect{216, 274, 306, 306}
 )
+
+type popupLayoutRects struct {
+	W       int32
+	H       int32
+	Header  rect
+	BtnGo   rect
+	BtnLang rect
+	BtnCopy rect
+	Card    rect
+	Edit    rect
+}
+
+func computePopupLayout(w, h int32) popupLayoutRects {
+	if w < minPopupW {
+		w = minPopupW
+	}
+	if h < minPopupH {
+		h = minPopupH
+	}
+	copyR := rect{w - 102, 12, w - 16, 44}
+	langR := rect{copyR.Left - 150, 12, copyR.Left - 8, 44}
+	goR := rect{langR.Left - 64, 12, langR.Left - 8, 44}
+	hdrW := goR.Left - 24
+	if hdrW < 40 {
+		hdrW = 40
+	}
+	return popupLayoutRects{
+		W:       w,
+		H:       h,
+		Header:  rect{16, 18, 16 + hdrW, 42},
+		BtnGo:   goR,
+		BtnLang: langR,
+		BtnCopy: copyR,
+		Card:    rect{12, 52, w - 12, h - 12},
+		Edit:    rect{22, 62, w - 22, h - 22},
+	}
+}
 
 type point struct{ X, Y int32 }
 type rect struct{ Left, Top, Right, Bottom int32 }
@@ -285,6 +339,14 @@ type paintStruct struct {
 	FRestore    int32
 	FIncUpdate  int32
 	RgbReserved [32]byte
+}
+
+type minMaxInfo struct {
+	PtReserved     point
+	PtMaxSize      point
+	PtMaxPosition  point
+	PtMinTrackSize point
+	PtMaxTrackSize point
 }
 
 type wndClassExW struct {
@@ -511,6 +573,8 @@ type appUI struct {
 	ibeamCursor      uintptr
 	trayRetryCount   int
 	mutexHandle      uintptr
+	winW             int32
+	winH             int32
 }
 
 var globalUI *appUI
@@ -722,12 +786,95 @@ func addTrayIcon(hwnd, hIcon uintptr, hotkey string) bool {
 	return ret != 0
 }
 
+func popupClientSize(hwnd uintptr) (int32, int32) {
+	var rc rect
+	if ok, _, _ := pGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&rc))); ok != 0 && rc.Right > 0 && rc.Bottom > 0 {
+		return rc.Right, rc.Bottom
+	}
+	if globalUI != nil && globalUI.winW > 0 && globalUI.winH > 0 {
+		return globalUI.winW, globalUI.winH
+	}
+	return defaultPopupW, defaultPopupH
+}
+
+func (ui *appUI) updateEditScrollBar(editH int32) {
+	lines, _, _ := pSendMessageW.Call(ui.editHwnd, emGetLineCnt, 0, 0)
+	visibleLines := int(editH) / 26
+	if visibleLines < 4 {
+		visibleLines = 4
+	}
+	if int(lines) > visibleLines {
+		pShowScrollBar.Call(ui.editHwnd, 1, 1)
+	} else {
+		pShowScrollBar.Call(ui.editHwnd, 1, 0)
+	}
+}
+
+func hitTestPopupBorder(hwnd uintptr, lParam uintptr) uintptr {
+	var r rect
+	if ok, _, _ := pGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&r))); ok == 0 {
+		return 0
+	}
+	x, y := clientXY(lParam)
+	left := x < r.Left+resizeGripPx
+	right := x >= r.Right-resizeGripPx
+	top := y < r.Top+resizeGripPx
+	bottom := y >= r.Bottom-resizeGripPx
+	switch {
+	case top && left:
+		return htTopLeft
+	case top && right:
+		return htTopRight
+	case bottom && left:
+		return htBottomLeft
+	case bottom && right:
+		return htBottomRight
+	case left:
+		return htLeft
+	case right:
+		return htRight
+	case top:
+		return htTop
+	case bottom:
+		return htBottom
+	}
+	return 0
+}
+
 func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	if message != 0 && globalUI != nil && globalUI.wmTaskbarCreated != 0 && message == globalUI.wmTaskbarCreated {
 		addTrayIcon(hwnd, globalUI.trayIcon, globalUI.cfg.Hotkey)
 		return 0
 	}
 	switch message {
+	case wmGetMinMaxInfo:
+		if lParam != 0 {
+			mmi := (*minMaxInfo)(unsafe.Pointer(lParam))
+			mmi.PtMinTrackSize = point{X: minPopupW, Y: minPopupH}
+			return 0
+		}
+	case wmNcHitTest:
+		if ht := hitTestPopupBorder(hwnd, lParam); ht != 0 {
+			return ht
+		}
+	case wmSize:
+		w := int32(lParam & 0xFFFF)
+		h := int32((lParam >> 16) & 0xFFFF)
+		if w > 0 && h > 0 {
+			if rgn, _, _ := pCreateRoundRectRgn.Call(0, 0, uintptr(w+1), uintptr(h+1), 16, 16); rgn != 0 {
+				pSetWindowRgn.Call(hwnd, rgn, 1)
+			}
+			if globalUI != nil {
+				globalUI.winW = w
+				globalUI.winH = h
+				ly := computePopupLayout(w, h)
+				pMoveWindow.Call(globalUI.headerHwnd, uintptr(ly.Header.Left), uintptr(ly.Header.Top), uintptr(ly.Header.Right-ly.Header.Left), uintptr(ly.Header.Bottom-ly.Header.Top), 1)
+				pMoveWindow.Call(globalUI.editHwnd, uintptr(ly.Edit.Left), uintptr(ly.Edit.Top), uintptr(ly.Edit.Right-ly.Edit.Left), uintptr(ly.Edit.Bottom-ly.Edit.Top), 1)
+				globalUI.updateEditScrollBar(ly.Edit.Bottom - ly.Edit.Top)
+				pInvalidateRect.Call(hwnd, 0, 1)
+			}
+		}
+		return 0
 	case wmActivate:
 		if (wParam & 0xFFFF) == 0 && globalUI != nil {
 			if lParam != globalUI.langHwnd {
@@ -737,7 +884,9 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		return 0
 	case wmLButtonDown:
 		x, y := clientXY(lParam)
-		if !ptInRect(rectBtnGo, x, y) && !ptInRect(rectBtnLang, x, y) && !ptInRect(rectBtnCopy, x, y) {
+		w, h := popupClientSize(hwnd)
+		ly := computePopupLayout(w, h)
+		if !ptInRect(ly.BtnGo, x, y) && !ptInRect(ly.BtnLang, x, y) && !ptInRect(ly.BtnCopy, x, y) {
 			pReleaseCapture.Call()
 			pSendMessageW.Call(hwnd, wmNcLButtonDown, htCaption, 0)
 		}
@@ -745,15 +894,17 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	case wmLButtonUp:
 		if globalUI != nil {
 			x, y := clientXY(lParam)
-			if ptInRect(rectBtnGo, x, y) {
+			w, h := popupClientSize(hwnd)
+			ly := computePopupLayout(w, h)
+			if ptInRect(ly.BtnGo, x, y) {
 				txt := strings.TrimSpace(getWindowText(globalUI.editHwnd))
 				if txt != "" {
 					globalUI.lastSource = txt
 					globalUI.translateAndShow(txt)
 				}
-			} else if ptInRect(rectBtnLang, x, y) {
+			} else if ptInRect(ly.BtnLang, x, y) {
 				globalUI.openLangPicker()
-			} else if ptInRect(rectBtnCopy, x, y) {
+			} else if ptInRect(ly.BtnCopy, x, y) {
 				txt := getWindowText(globalUI.editHwnd)
 				if txt == "" {
 					txt = globalUI.lastText
@@ -769,11 +920,14 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		if globalUI != nil {
 			var ps paintStruct
 			hdc, _, _ := pBeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
+			w, h := popupClientSize(hwnd)
+			ly := computePopupLayout(w, h)
+
 			brush, _, _ := pCreateSolidBrush.Call(colBg)
 			pen, _, _ := pCreatePen.Call(0, 1, colBorder)
 			oldB, _, _ := pSelectObject.Call(hdc, brush)
 			oldP, _, _ := pSelectObject.Call(hdc, pen)
-			pRoundRect.Call(hdc, 0, 0, 480, 256, 16, 16)
+			pRoundRect.Call(hdc, 0, 0, uintptr(ly.W), uintptr(ly.H), 16, 16)
 			pSelectObject.Call(hdc, oldB)
 			pSelectObject.Call(hdc, oldP)
 			pDeleteObject.Call(brush)
@@ -784,19 +938,29 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			cPen, _, _ := pCreatePen.Call(0, 1, colBorder)
 			oldCB, _, _ := pSelectObject.Call(hdc, cBrush)
 			oldCP, _, _ := pSelectObject.Call(hdc, cPen)
-			pRoundRect.Call(hdc, 12, 52, 468, 244, 12, 12)
+			pRoundRect.Call(hdc, uintptr(ly.Card.Left), uintptr(ly.Card.Top), uintptr(ly.Card.Right), uintptr(ly.Card.Bottom), 12, 12)
 			pSelectObject.Call(hdc, oldCB)
 			pSelectObject.Call(hdc, oldCP)
 			pDeleteObject.Call(cBrush)
 			pDeleteObject.Call(cPen)
 
+			// Subtle bottom-right resize grip indicator
+			gPen, _, _ := pCreatePen.Call(0, 1, colTextMuted)
+			oldGP, _, _ := pSelectObject.Call(hdc, gPen)
+			pMoveToEx.Call(hdc, uintptr(ly.W-10), uintptr(ly.H-4), 0)
+			pLineTo.Call(hdc, uintptr(ly.W-4), uintptr(ly.H-10))
+			pMoveToEx.Call(hdc, uintptr(ly.W-14), uintptr(ly.H-4), 0)
+			pLineTo.Call(hdc, uintptr(ly.W-4), uintptr(ly.H-14))
+			pSelectObject.Call(hdc, oldGP)
+			pDeleteObject.Call(gPen)
+
 			langLbl := globalUI.shownLang
 			if langLbl == "" {
 				langLbl = globalUI.cfg.TargetLang
 			}
-			paintPillButton(hdc, rectBtnGo, "Go", false)
-			paintPillButton(hdc, rectBtnLang, "To: "+langLbl+" ▾", false)
-			paintPillButton(hdc, rectBtnCopy, "Copy", true)
+			paintPillButton(hdc, ly.BtnGo, "Go", false)
+			paintPillButton(hdc, ly.BtnLang, "To: "+langLbl+" ▾", false)
+			paintPillButton(hdc, ly.BtnCopy, "Copy", true)
 
 			pEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 			return 0
@@ -1142,11 +1306,13 @@ func (ui *appUI) showPopup(title, body string) {
 	pSetWindowTextW.Call(ui.headerHwnd, uintptr(unsafe.Pointer(utf16Ptr(title))))
 	pSetWindowTextW.Call(ui.editHwnd, uintptr(unsafe.Pointer(utf16Ptr(bodyCRLF))))
 
-	lines, _, _ := pSendMessageW.Call(ui.editHwnd, emGetLineCnt, 0, 0)
-	if lines > 6 {
-		pShowScrollBar.Call(ui.editHwnd, 1, 1)
-	} else {
-		pShowScrollBar.Call(ui.editHwnd, 1, 0)
+	w := ui.winW
+	h := ui.winH
+	if w < minPopupW {
+		w = defaultPopupW
+	}
+	if h < minPopupH {
+		h = defaultPopupH
 	}
 
 	vis, _, _ := pIsWindowVisible.Call(ui.mainHwnd)
@@ -1154,7 +1320,14 @@ func (ui *appUI) showPopup(title, body string) {
 		var pt point
 		pGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
 		wa := monitorWorkArea(pt)
-		w, h := int32(480), int32(256)
+		maxW := wa.Right - wa.Left - 24
+		maxH := wa.Bottom - wa.Top - 24
+		if maxW >= minPopupW && w > maxW {
+			w = maxW
+		}
+		if maxH >= minPopupH && h > maxH {
+			h = maxH
+		}
 		x := pt.X + 12
 		y := pt.Y + 14
 		if x+w > wa.Right-16 {
@@ -1173,6 +1346,9 @@ func (ui *appUI) showPopup(title, body string) {
 		pShowWindow.Call(ui.mainHwnd, swShow)
 		pSetForegroundWindow.Call(ui.mainHwnd)
 	}
+	cw, ch := popupClientSize(ui.mainHwnd)
+	ly := computePopupLayout(cw, ch)
+	ui.updateEditScrollBar(ly.Edit.Bottom - ly.Edit.Top)
 	pInvalidateRect.Call(ui.mainHwnd, 0, 1)
 	pUpdateWindow.Call(ui.mainHwnd)
 }
@@ -1218,8 +1394,10 @@ func (ui *appUI) openLangPicker() {
 	if vis != 0 {
 		var r rect
 		pGetWindowRect.Call(ui.mainHwnd, uintptr(unsafe.Pointer(&r)))
-		x, y = r.Left+40, r.Top+44
-		anchor = point{X: r.Left + 40, Y: r.Top + 44}
+		cw, ch := popupClientSize(ui.mainHwnd)
+		ly := computePopupLayout(cw, ch)
+		x, y = r.Left+ly.BtnLang.Left, r.Top+44
+		anchor = point{X: x, Y: y}
 	} else {
 		pGetCursorPos.Call(uintptr(unsafe.Pointer(&anchor)))
 		x, y = anchor.X-w/2, anchor.Y-h-20
@@ -1634,6 +1812,8 @@ func runTrayApp(cfg Config, cfgPath string) error {
 		trayIcon:         hIcon,
 		ibeamCursor:      hIBeamCursor,
 		mutexHandle:      mutexHandle,
+		winW:             defaultPopupW,
+		winH:             defaultPopupH,
 	}
 
 	if !isHotkeyDisabled(cfg.Hotkey) {

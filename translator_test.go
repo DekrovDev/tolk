@@ -148,6 +148,26 @@ func TestUIASelectionSafe(t *testing.T) {
 	}
 }
 
+func TestPopupLayoutResize(t *testing.T) {
+	def := computePopupLayout(defaultPopupW, defaultPopupH)
+	if def.BtnGo.Left != 164 || def.BtnLang.Left != 228 || def.BtnCopy.Left != 378 {
+		t.Fatalf("unexpected default button layout: %+v", def)
+	}
+	if def.Edit.Right-def.Edit.Left != 436 || def.Edit.Bottom-def.Edit.Top != 172 {
+		t.Fatalf("unexpected default edit size: %+v", def)
+	}
+
+	wide := computePopupLayout(800, 500)
+	if wide.BtnCopy.Right != 784 || wide.Edit.Right-wide.Edit.Left != 756 || wide.Edit.Bottom-wide.Edit.Top != 416 {
+		t.Fatalf("unexpected resized layout: %+v", wide)
+	}
+
+	clamped := computePopupLayout(100, 50)
+	if clamped.W != minPopupW || clamped.H != minPopupH {
+		t.Fatalf("expected min clamp (%dx%d), got (%dx%d)", minPopupW, minPopupH, clamped.W, clamped.H)
+	}
+}
+
 func TestConfigCommentsAndDisabledHotkey(t *testing.T) {
 	for _, spec := range []string{"", "none", "None", "OFF", "disabled"} {
 		if !isHotkeyDisabled(spec) {
