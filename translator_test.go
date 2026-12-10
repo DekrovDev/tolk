@@ -134,6 +134,12 @@ func TestUIASelectionSafe(t *testing.T) {
 	if !shouldShowSelectionBadge(true, true, uiaSelectionInfo{Supported: true}, uiaSelectionInfo{Supported: true}) {
 		t.Fatalf("expected drag with I-beam to show badge even when UIA selection is empty")
 	}
+	if !shouldShowSelectionBadge(true, false, uiaSelectionInfo{DirectTextHit: true, TextLikeTarget: true}, uiaSelectionInfo{}) {
+		t.Fatalf("expected drag starting/ending on Edit/Text element to show badge even without I-beam")
+	}
+	if shouldShowSelectionBadge(true, false, uiaSelectionInfo{TextLikeTarget: true, DirectTextHit: false}, uiaSelectionInfo{}) {
+		t.Fatalf("expected drag on empty Document background without I-beam or selection to suppress badge")
+	}
 	if !shouldShowSelectionBadge(true, false, uiaSelectionInfo{HasText: true, Supported: true}, uiaSelectionInfo{}) {
 		t.Fatalf("expected UIA-confirmed selection to show badge regardless of cursor")
 	}

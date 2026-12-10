@@ -98,6 +98,8 @@ type uiaSelectionInfo struct {
 	Supported      bool
 	NonTextControl bool
 	TextLikeTarget bool
+	DirectTextHit  bool
+	ControlType    int32
 }
 
 func isNonTextControlType(ctrlType int32, procName string) bool {
@@ -192,7 +194,29 @@ func checkElementHierarchySelection(startElem uintptr, walker uintptr, maxAncest
 	return false, supported
 }
 
-func inspectUIASelection(pt point, procName string) uiaSelectionInfo {
+func inspectElementAtPoint(uia, walker uintptr, pt point, procName string, maxAncestors int) uiaSelectionInfo {
+	var out uiaSelectionInfo
+	var elem uintptr
+	ptPacked := uintptr(uint32(pt.X)) | (uintptr(uint32(pt.Y)) << 32)
+	if vtblCall(uia, 7, ptPacked, uintptr(unsafe.Pointer(&elem))) != 0 || elem == 0 {
+		return out
+	}
+	defer comRelease(elem)
+
+	var ctrlType int32
+	if vtblCall(elem, 21, uintptr(unsafe.Pointer(&ctrlType))) == 0 { // get_CurrentControlType
+		out.ControlType = ctrlType
+		out.NonTextControl = isNonTextControlType(ctrlType, procName)
+		out.DirectTextHit = ctrlType == 50004 || ctrlType == 50020
+		out.TextLikeTarget = out.DirectTextHit || ctrlType == 50030
+	}
+	has, sup := checkElementHierarchySelection(elem, walker, maxAncestors)
+	out.Supported = sup
+	out.HasText = has
+	return out
+}
+
+func inspectUIADragSelection(downPt, upPt point, procName string) uiaSelectionInfo {
 	var out uiaSelectionInfo
 
 	// Pin goroutine to one OS thread for the entire COM/UIA call lifetime.
@@ -223,23 +247,45 @@ func inspectUIASelection(pt point, procName string) uiaSelectionInfo {
 		defer comRelease(walker)
 	}
 
-	// Try ElementFromPoint first (index 7).
-	var elem uintptr
-	ptPacked := uintptr(uint32(pt.X)) | (uintptr(uint32(pt.Y)) << 32)
-	if vtblCall(uia, 7, ptPacked, uintptr(unsafe.Pointer(&elem))) == 0 && elem != 0 {
-		defer comRelease(elem)
-		var ctrlType int32
-		if vtblCall(elem, 21, uintptr(unsafe.Pointer(&ctrlType))) == 0 { // get_CurrentControlType
-			out.NonTextControl = isNonTextControlType(ctrlType, procName)
-			out.TextLikeTarget = ctrlType == 50004 || ctrlType == 50020 || ctrlType == 50030
-		}
-		has, sup := checkElementHierarchySelection(elem, walker, 4)
-		if sup {
+	// Traverse up to 20 ancestors so deeply nested DOMs (e.g. Gmail tables in Firefox) reach Document TextPattern.
+	endInfo := inspectElementAtPoint(uia, walker, upPt, procName, 20)
+	if endInfo.HasText {
+		return endInfo
+	}
+
+	out = endInfo
+	// When dragging from text onto a trailing button/link (e.g. "Accedi" in Gmail),
+	// only treat NonTextControl as blocking if the drag actually started on a UI control.
+	if downPt.X != upPt.X || downPt.Y != upPt.Y {
+		startInfo := inspectElementAtPoint(uia, walker, downPt, procName, 20)
+		if startInfo.Supported {
 			out.Supported = true
 		}
-		if has {
+		if startInfo.HasText {
 			out.HasText = true
+			out.NonTextControl = false
 			return out
+		}
+		out.NonTextControl = startInfo.NonTextControl
+		if startInfo.DirectTextHit {
+			out.DirectTextHit = true
+			out.TextLikeTarget = true
+		}
+		// If drag started and ended in margins around a paragraph, probe the midpoint once.
+		if !out.NonTextControl && !out.DirectTextHit {
+			midPt := point{X: (downPt.X + upPt.X) / 2, Y: (downPt.Y + upPt.Y) / 2}
+			midInfo := inspectElementAtPoint(uia, walker, midPt, procName, 20)
+			if midInfo.Supported {
+				out.Supported = true
+			}
+			if midInfo.HasText {
+				out.HasText = true
+				return out
+			}
+			if midInfo.DirectTextHit {
+				out.DirectTextHit = true
+				out.TextLikeTarget = true
+			}
 		}
 	}
 
@@ -247,7 +293,7 @@ func inspectUIASelection(pt point, procName string) uiaSelectionInfo {
 	var foc uintptr
 	if vtblCall(uia, 8, uintptr(unsafe.Pointer(&foc))) == 0 && foc != 0 {
 		defer comRelease(foc)
-		has, sup := checkElementHierarchySelection(foc, walker, 2)
+		has, sup := checkElementHierarchySelection(foc, walker, 8)
 		if sup {
 			out.Supported = true
 		}
@@ -258,6 +304,10 @@ func inspectUIASelection(pt point, procName string) uiaSelectionInfo {
 	}
 
 	return out
+}
+
+func inspectUIASelection(pt point, procName string) uiaSelectionInfo {
+	return inspectUIADragSelection(pt, pt, procName)
 }
 
 // checkUIASelection returns (hasText, supported) for UI Automation TextPattern selection.

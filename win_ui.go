@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -20,6 +22,7 @@ var (
 	shell32  = syscall.NewLazyDLL("shell32.dll")
 	gdi32    = syscall.NewLazyDLL("gdi32.dll")
 	uxtheme  = syscall.NewLazyDLL("uxtheme.dll")
+	wtsapi32 = syscall.NewLazyDLL("wtsapi32.dll")
 
 	pGetKeyState          = user32.NewProc("GetKeyState")
 	pGetDoubleClickTime   = user32.NewProc("GetDoubleClickTime")
@@ -111,7 +114,11 @@ var (
 	pRoundRect           = gdi32.NewProc("RoundRect")
 	pMoveToEx            = gdi32.NewProc("MoveToEx")
 	pLineTo              = gdi32.NewProc("LineTo")
+	pWtsRegSessionNotif  = wtsapi32.NewProc("WTSRegisterSessionNotification")
+	pWtsUnregSession     = wtsapi32.NewProc("WTSUnRegisterSessionNotification")
 )
+
+var debugSelectionLog bool
 
 const (
 	cfUnicodeText  = 13
@@ -141,11 +148,14 @@ const (
 	wmTimer         = 0x0113
 	wmCtlColorEdit  = 0x0133
 	wmCtlColorList  = 0x0134
-	wmCtlColorStat  = 0x0138
-	wmLButtonDown   = 0x0201
-	wmLButtonUp     = 0x0202
-	wmRButtonUp     = 0x0205
-	wmHotkey        = 0x0312
+	wmCtlColorStat   = 0x0138
+	wmMouseMove      = 0x0200
+	wmLButtonDown    = 0x0201
+	wmLButtonUp      = 0x0202
+	wmRButtonUp      = 0x0205
+	wmPowerBroadcast = 0x0218
+	wmWtsSessionChg  = 0x02B1
+	wmHotkey         = 0x0312
 	wmUser          = 0x0400
 	wmTray          = wmUser + 1
 	wmShowBadge     = wmUser + 2
@@ -154,6 +164,7 @@ const (
 	wmTranslateDone = wmUser + 5
 	wmCheckSel      = wmUser + 6
 	wmCopyReady     = wmUser + 7
+	wmDragStart     = wmUser + 8
 
 	htCaption     = 2
 	htLeft        = 10
@@ -557,11 +568,15 @@ type appUI struct {
 	lastSource    string
 	shownLang     string
 	filteredLang  []LangOption
-	downPt        point
-	downIBeam     bool
-	lastUpPt      point
-	lastUpMs      uint32
-	downOnBdg     bool
+	downPt           point
+	downIBeam        bool
+	isLDown          atomic.Bool
+	dragSawIBeam     atomic.Bool
+	dragSeq          atomic.Uint64
+	lastSelStartPack atomic.Uint64
+	lastUpPt         point
+	lastUpMs         uint32
+	downOnBdg        bool
 	mu               sync.Mutex
 	pendingTitle     string
 	pendingBody      string
@@ -575,6 +590,9 @@ type appUI struct {
 	mutexHandle      uintptr
 	winW             int32
 	winH             int32
+	hookCallback     uintptr
+	traceMu          sync.Mutex
+	traceLines       int
 }
 
 var globalUI *appUI
@@ -633,18 +651,46 @@ func shouldShowSelectionBadge(isDrag, hadIBeam bool, initial, retried uiaSelecti
 		return false
 	}
 	if isDrag {
-		// Allow drag fallback only when the pointer used a text I-beam cursor,
-		// avoiding false positives on empty backgrounds, images, games, or canvas drags.
-		return hadIBeam
+		// Allow drag fallback when pointer used I-beam OR drag started/ended directly on an Edit/Text element,
+		// so deep browser pages / custom DPI cursors still work without firing on empty backgrounds or images.
+		return hadIBeam || initial.DirectTextHit || retried.DirectTextHit
 	}
 	// Double-click fallback for Edit/Text/Document controls when UIA GetSelection lags/omits text.
 	return hadIBeam && (initial.TextLikeTarget || retried.TextLikeTarget)
+}
+
+func (ui *appUI) tracef(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	if debugSelectionLog {
+		fmt.Fprintln(os.Stderr, msg)
+	}
+	if ui == nil || ui.cfgPath == "" {
+		return
+	}
+	tracePath := filepath.Join(filepath.Dir(ui.cfgPath), "trace.log")
+	line := time.Now().Format("15:04:05.000") + " " + msg + "\n"
+	ui.traceMu.Lock()
+	defer ui.traceMu.Unlock()
+	if ui.traceLines >= 80 {
+		_ = os.WriteFile(tracePath, []byte(line), 0o600)
+		ui.traceLines = 1
+		return
+	}
+	f, err := os.OpenFile(tracePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err == nil {
+		_, _ = f.WriteString(line)
+		_ = f.Close()
+		ui.traceLines++
+	}
 }
 
 func mouseHookProc(nCode int32, wParam, lParam uintptr) uintptr {
 	if nCode >= 0 && (wParam == wmLButtonDown || wParam == wmLButtonUp) && globalUI != nil && lParam != 0 {
 		fg, _, _ := pGetForegroundWindow.Call()
 		if fg != 0 && (fg == globalUI.mainHwnd || fg == globalUI.langHwnd) {
+			if wParam == wmLButtonUp {
+				globalUI.isLDown.Store(false)
+			}
 			ret, _, _ := pCallNextHookEx.Call(0, uintptr(nCode), wParam, lParam)
 			return ret
 		}
@@ -653,13 +699,24 @@ func mouseHookProc(nCode int32, wParam, lParam uintptr) uintptr {
 		case wmLButtonDown:
 			if pointInBadge(info.Pt) {
 				globalUI.downOnBdg = true
+				globalUI.isLDown.Store(false)
 			} else {
 				globalUI.downOnBdg = false
 				globalUI.downPt = info.Pt
-				globalUI.downIBeam = globalUI.isIBeamCursor()
+				ibeam := globalUI.isIBeamCursor()
+				globalUI.downIBeam = ibeam
+				globalUI.dragSawIBeam.Store(ibeam)
+				globalUI.isLDown.Store(true)
+				seq := globalUI.dragSeq.Add(1)
 				pPostMessageW.Call(globalUI.mainHwnd, wmHideBadge, 0, 0)
+				if !ibeam {
+					pPostMessageW.Call(globalUI.mainHwnd, wmDragStart, uintptr(seq), 0)
+				}
 			}
 		case wmLButtonUp:
+			globalUI.isLDown.Store(false)
+			sawIBeam := globalUI.dragSawIBeam.Load()
+			globalUI.dragSawIBeam.Store(false)
 			if globalUI.downOnBdg && pointInBadge(info.Pt) {
 				globalUI.downOnBdg = false
 				pPostMessageW.Call(globalUI.mainHwnd, wmBadgeClick, 0, 0)
@@ -687,9 +744,11 @@ func mouseHookProc(nCode int32, wParam, lParam uintptr) uintptr {
 				if dragged {
 					flags |= 1
 				}
-				if globalUI.downIBeam || globalUI.isIBeamCursor() {
+				if sawIBeam || globalUI.downIBeam || globalUI.isIBeamCursor() {
 					flags |= 2
 				}
+				startPack := uint64(uint32(globalUI.downPt.X)) | (uint64(uint32(globalUI.downPt.Y)) << 32)
+				globalUI.lastSelStartPack.Store(startPack)
 				packedPt := uintptr(uint32(info.Pt.X)) | (uintptr(uint32(info.Pt.Y)) << 32)
 				pPostMessageW.Call(globalUI.mainHwnd, wmCheckSel, flags, packedPt)
 			}
@@ -983,11 +1042,43 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			globalUI.handleTranslateHotkey()
 		}
 		return 0
+	case wmPowerBroadcast:
+		// Re-arm WH_MOUSE_LL when Windows resumes from sleep/standby.
+		if globalUI != nil && (wParam == 0x0012 || wParam == 0x0007) {
+			globalUI.reinstallMouseHook()
+		}
+		return 1
+	case wmWtsSessionChg:
+		// Re-arm WH_MOUSE_LL after screen unlock (WTS_SESSION_UNLOCK = 0x8).
+		if globalUI != nil && wParam == 0x8 {
+			globalUI.reinstallMouseHook()
+		}
+		return 0
+	case wmDragStart:
+		if globalUI != nil {
+			seq := uint64(wParam)
+			go func() {
+				// Sample cursor off the hook thread while LButton is held so margin drags across text still catch I-beam.
+				for i := 0; i < 45; i++ {
+					time.Sleep(45 * time.Millisecond)
+					if !globalUI.isLDown.Load() || globalUI.dragSeq.Load() != seq || globalUI.dragSawIBeam.Load() {
+						return
+					}
+					if globalUI.isIBeamCursor() {
+						globalUI.dragSawIBeam.Store(true)
+						return
+					}
+				}
+			}()
+		}
+		return 0
 	case wmCheckSel:
 		if globalUI != nil {
 			isDrag := (wParam & 1) != 0
 			hadIBeam := (wParam & 2) != 0
 			pt := point{X: int32(uint32(lParam & 0xFFFFFFFF)), Y: int32(uint32((lParam >> 32) & 0xFFFFFFFF))}
+			startPack := globalUI.lastSelStartPack.Load()
+			startPt := point{X: int32(uint32(startPack & 0xFFFFFFFF)), Y: int32(uint32((startPack >> 32) & 0xFFFFFFFF))}
 			go func() {
 				// Small delay lets target app finalize selection state after mouse up
 				time.Sleep(40 * time.Millisecond)
@@ -995,17 +1086,16 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 				if !isDrag && proc == "telegram.exe" {
 					return
 				}
-				info := inspectUIASelection(pt, proc)
-				if info.HasText {
-					pPostMessageW.Call(hwnd, wmShowBadge, uintptr(pt.X), uintptr(pt.Y))
-					return
-				}
+				info := inspectUIADragSelection(startPt, pt, proc)
 				var info2 uiaSelectionInfo
-				if !info.NonTextControl && (isDrag || (hadIBeam && info.TextLikeTarget)) {
+				if !info.HasText && !info.NonTextControl && (isDrag || (hadIBeam && info.TextLikeTarget)) {
 					time.Sleep(60 * time.Millisecond)
-					info2 = inspectUIASelection(pt, proc)
+					info2 = inspectUIADragSelection(startPt, pt, proc)
 				}
-				if shouldShowSelectionBadge(isDrag, hadIBeam, info, info2) {
+				show := shouldShowSelectionBadge(isDrag, hadIBeam, info, info2)
+				globalUI.tracef("sel proc=%s drag=%v ibeam=%v start=(%d,%d) end=(%d,%d) info1=%+v info2=%+v show=%v",
+					proc, isDrag, hadIBeam, startPt.X, startPt.Y, pt.X, pt.Y, info, info2, show)
+				if show {
 					pPostMessageW.Call(hwnd, wmShowBadge, uintptr(pt.X), uintptr(pt.Y))
 				}
 			}()
@@ -1161,6 +1251,9 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 	case wmDestroy:
+		if pWtsUnregSession.Find() == nil {
+			pWtsUnregSession.Call(hwnd)
+		}
 		if globalUI != nil {
 			if globalUI.mouseHook != 0 {
 				pUnhookWindowsHookEx.Call(globalUI.mouseHook)
@@ -1189,6 +1282,23 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	}
 	ret, _, _ := pDefWindowProcW.Call(hwnd, uintptr(message), wParam, lParam)
 	return ret
+}
+
+func (ui *appUI) reinstallMouseHook() {
+	if ui == nil || ui.hookCallback == 0 {
+		return
+	}
+	if ui.mouseHook != 0 {
+		pUnhookWindowsHookEx.Call(ui.mouseHook)
+		ui.mouseHook = 0
+	}
+	ui.downOnBdg = false
+	ui.isLDown.Store(false)
+	ui.dragSawIBeam.Store(false)
+	if hook, _, _ := pSetWindowsHookExW.Call(whMouseLL, ui.hookCallback, 0, 0); hook != 0 {
+		ui.mouseHook = hook
+	}
+	ui.tracef("reinstallMouseHook hook=0x%x", ui.mouseHook)
 }
 
 func (ui *appUI) restartSelf() {
@@ -1787,9 +1897,13 @@ func runTrayApp(cfg Config, cfgPath string) error {
 		pSendMessageW.Call(headerHwnd, wmSetFont, smallFont, 1)
 	}
 
-	hook, _, _ := pSetWindowsHookExW.Call(whMouseLL, syscall.NewCallback(mouseHookProc), 0, 0)
+	hookCb := syscall.NewCallback(mouseHookProc)
+	hook, _, _ := pSetWindowsHookExW.Call(whMouseLL, hookCb, 0, 0)
 
 	wmTaskbarCreated, _, _ := pRegisterWindowMsgW.Call(uintptr(unsafe.Pointer(utf16Ptr("TaskbarCreated"))))
+	if pWtsRegSessionNotif.Find() == nil {
+		pWtsRegSessionNotif.Call(hwnd, 0)
+	}
 
 	globalUI = &appUI{
 		cfg:              cfg,
@@ -1808,6 +1922,7 @@ func runTrayApp(cfg Config, cfgPath string) error {
 		bgBrush:          bgBrush,
 		cardBrush:        cardBrush,
 		mouseHook:        hook,
+		hookCallback:     hookCb,
 		wmTaskbarCreated: uint32(wmTaskbarCreated),
 		trayIcon:         hIcon,
 		ibeamCursor:      hIBeamCursor,
@@ -1827,6 +1942,10 @@ func runTrayApp(cfg Config, cfgPath string) error {
 	if !addTrayIcon(hwnd, hIcon, cfg.Hotkey) {
 		pSetTimer.Call(hwnd, idTimerTrayRetry, 1000, 0)
 	}
+	if cfgPath != "" {
+		_ = os.Remove(filepath.Join(filepath.Dir(cfgPath), "trace.log"))
+	}
+	globalUI.tracef("started pid=%d hook=0x%x ibeam=0x%x", os.Getpid(), hook, hIBeamCursor)
 
 	const (
 		wmKeyDown = 0x0100

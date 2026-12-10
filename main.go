@@ -10,7 +10,9 @@ func main() {
 	textFlag := flag.String("text", "", "Translate a single text from CLI and exit")
 	toFlag := flag.String("to", "", "Override target language (e.g. RU, EN-US, DE)")
 	providerFlag := flag.String("provider", "", "Override provider (deepl, openai, google)")
+	debugFlag := flag.Bool("debug", false, "Log selection and UIA diagnostics to stderr")
 	flag.Parse()
+	debugSelectionLog = *debugFlag
 
 	cfg, cfgPath, err := loadOrCreateConfig()
 	if err != nil {
