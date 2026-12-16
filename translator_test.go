@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -83,6 +84,23 @@ func TestFilterLanguages(t *testing.T) {
 	}
 	if got := filterLanguages("google", "ja"); len(got) == 0 || got[0].Code != "JA" {
 		t.Fatalf("expected JA first for 'ja', got %+v", got)
+	}
+	seen := make(map[string]bool, len(AllLanguages))
+	prevName := ""
+	for _, l := range AllLanguages {
+		if seen[l.Code] {
+			t.Fatalf("duplicate language code: %s", l.Code)
+		}
+		seen[l.Code] = true
+		parts := strings.SplitN(l.Label, " — ", 2)
+		if len(parts) != 2 || parts[0] != l.Code || parts[1] == "" {
+			t.Fatalf("unexpected label format for %+v", l)
+		}
+		name := strings.ToLower(parts[1])
+		if prevName > name {
+			t.Fatalf("languages out of alphabetical order: %q before %q", prevName, name)
+		}
+		prevName = name
 	}
 }
 
