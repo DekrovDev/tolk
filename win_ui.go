@@ -176,9 +176,9 @@ const (
 	htBottomLeft  = 16
 	htBottomRight = 17
 
-	defaultPopupW = 480
+	defaultPopupW = 540
 	defaultPopupH = 256
-	minPopupW     = 360
+	minPopupW     = 450
 	minPopupH     = 180
 	resizeGripPx  = 8
 
@@ -254,14 +254,15 @@ var (
 )
 
 type popupLayoutRects struct {
-	W       int32
-	H       int32
-	Header  rect
-	BtnGo   rect
-	BtnLang rect
-	BtnCopy rect
-	Card    rect
-	Edit    rect
+	W          int32
+	H          int32
+	Header     rect
+	BtnGo      rect
+	BtnLang    rect
+	BtnReplace rect
+	BtnCopy    rect
+	Card       rect
+	Edit       rect
 }
 
 func computePopupLayout(w, h int32) popupLayoutRects {
@@ -271,22 +272,24 @@ func computePopupLayout(w, h int32) popupLayoutRects {
 	if h < minPopupH {
 		h = minPopupH
 	}
-	copyR := rect{w - 102, 12, w - 16, 44}
-	langR := rect{copyR.Left - 150, 12, copyR.Left - 8, 44}
-	goR := rect{langR.Left - 64, 12, langR.Left - 8, 44}
+	copyR := rect{w - 86, 12, w - 16, 44}
+	replaceR := rect{copyR.Left - 90, 12, copyR.Left - 8, 44}
+	langR := rect{replaceR.Left - 138, 12, replaceR.Left - 8, 44}
+	goR := rect{langR.Left - 56, 12, langR.Left - 8, 44}
 	hdrW := goR.Left - 24
 	if hdrW < 40 {
 		hdrW = 40
 	}
 	return popupLayoutRects{
-		W:       w,
-		H:       h,
-		Header:  rect{16, 18, 16 + hdrW, 42},
-		BtnGo:   goR,
-		BtnLang: langR,
-		BtnCopy: copyR,
-		Card:    rect{12, 52, w - 12, h - 12},
-		Edit:    rect{22, 62, w - 22, h - 22},
+		W:          w,
+		H:          h,
+		Header:     rect{16, 18, 16 + hdrW, 42},
+		BtnGo:      goR,
+		BtnLang:    langR,
+		BtnReplace: replaceR,
+		BtnCopy:    copyR,
+		Card:       rect{12, 52, w - 12, h - 12},
+		Edit:       rect{22, 62, w - 22, h - 22},
 	}
 }
 
@@ -506,19 +509,26 @@ func setClipboardText(text string) {
 	pGlobalFree.Call(h)
 }
 
-func simulateCopy() {
+func simulateCtrlKey(vk uintptr) {
 	const (
 		vkShift   = 0x10
 		vkControl = 0x11
 		vkMenu    = 0x12
-		vkC       = 0x43
 	)
 	pKeybdEvent.Call(vkMenu, 0, keyeventfKeyUp, 0)
 	pKeybdEvent.Call(vkShift, 0, keyeventfKeyUp, 0)
 	pKeybdEvent.Call(vkControl, 0, 0, 0)
-	pKeybdEvent.Call(vkC, 0, 0, 0)
-	pKeybdEvent.Call(vkC, 0, keyeventfKeyUp, 0)
+	pKeybdEvent.Call(vk, 0, 0, 0)
+	pKeybdEvent.Call(vk, 0, keyeventfKeyUp, 0)
 	pKeybdEvent.Call(vkControl, 0, keyeventfKeyUp, 0)
+}
+
+func simulateCopy() {
+	simulateCtrlKey('C')
+}
+
+func simulatePaste() {
+	simulateCtrlKey('V')
 }
 
 func parseHotkey(spec string) (uint32, uint32) {
@@ -590,6 +600,7 @@ type appUI struct {
 	mutexHandle      uintptr
 	winW             int32
 	winH             int32
+	targetHwnd       uintptr
 	hookCallback     uintptr
 	traceMu          sync.Mutex
 	traceLines       int
@@ -655,8 +666,9 @@ func shouldShowSelectionBadge(isDrag, hadIBeam bool, initial, retried uiaSelecti
 		// so deep browser pages / custom DPI cursors still work without firing on empty backgrounds or images.
 		return hadIBeam || initial.DirectTextHit || retried.DirectTextHit
 	}
-	// Double-click fallback for Edit/Text/Document controls when UIA GetSelection lags/omits text.
-	return hadIBeam && (initial.TextLikeTarget || retried.TextLikeTarget)
+	// Double-click fallback when pointer is on text (I-beam) and not on a non-text control,
+	// so browsers/apps returning Window/Pane/Group without UIA TextPattern (e.g. Firefox ControlType 50032) still show the badge.
+	return hadIBeam
 }
 
 func (ui *appUI) tracef(format string, args ...any) {
@@ -945,7 +957,7 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		x, y := clientXY(lParam)
 		w, h := popupClientSize(hwnd)
 		ly := computePopupLayout(w, h)
-		if !ptInRect(ly.BtnGo, x, y) && !ptInRect(ly.BtnLang, x, y) && !ptInRect(ly.BtnCopy, x, y) {
+		if !ptInRect(ly.BtnGo, x, y) && !ptInRect(ly.BtnLang, x, y) && !ptInRect(ly.BtnReplace, x, y) && !ptInRect(ly.BtnCopy, x, y) {
 			pReleaseCapture.Call()
 			pSendMessageW.Call(hwnd, wmNcLButtonDown, htCaption, 0)
 		}
@@ -963,6 +975,16 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 				}
 			} else if ptInRect(ly.BtnLang, x, y) {
 				globalUI.openLangPicker()
+			} else if ptInRect(ly.BtnReplace, x, y) {
+				txt := getWindowText(globalUI.editHwnd)
+				if txt == "" {
+					txt = globalUI.lastText
+				}
+				if txt != "" {
+					globalUI.replaceSelectionWith(txt)
+				} else {
+					pShowWindow.Call(hwnd, swHide)
+				}
 			} else if ptInRect(ly.BtnCopy, x, y) {
 				txt := getWindowText(globalUI.editHwnd)
 				if txt == "" {
@@ -1019,6 +1041,7 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			}
 			paintPillButton(hdc, ly.BtnGo, "Go", false)
 			paintPillButton(hdc, ly.BtnLang, "To: "+langLbl+" ▾", false)
+			paintPillButton(hdc, ly.BtnReplace, "Replace", false)
 			paintPillButton(hdc, ly.BtnCopy, "Copy", true)
 
 			pEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
@@ -1088,7 +1111,7 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 				}
 				info := inspectUIADragSelection(startPt, pt, proc)
 				var info2 uiaSelectionInfo
-				if !info.HasText && !info.NonTextControl && (isDrag || (hadIBeam && info.TextLikeTarget)) {
+				if !info.HasText && !info.NonTextControl && (isDrag || hadIBeam || info.TextLikeTarget) {
 					time.Sleep(60 * time.Millisecond)
 					info2 = inspectUIADragSelection(startPt, pt, proc)
 				}
@@ -1338,6 +1361,12 @@ func (ui *appUI) handleTranslateHotkey() {
 	if err == nil {
 		ui.cfg = cfg
 	}
+	fg, _, _ := pGetForegroundWindow.Call()
+	if fg != 0 && fg != ui.mainHwnd && fg != ui.langHwnd && fg != ui.badgeHwnd {
+		ui.mu.Lock()
+		ui.targetHwnd = fg
+		ui.mu.Unlock()
+	}
 	seqBefore, _, _ := pGetClipboardSeqNo.Call()
 	simulateCopy()
 	hwnd := ui.mainHwnd
@@ -1363,6 +1392,31 @@ func (ui *appUI) handleTranslateHotkey() {
 		ui.pendingSrc = src
 		ui.mu.Unlock()
 		pPostMessageW.Call(hwnd, wmCopyReady, 0, 0)
+	}()
+}
+
+func (ui *appUI) replaceSelectionWith(txt string) {
+	setClipboardText(txt)
+	ui.mu.Lock()
+	target := ui.targetHwnd
+	ui.mu.Unlock()
+	if target != 0 {
+		pSetForegroundWindow.Call(target)
+	}
+	pShowWindow.Call(ui.mainHwnd, swHide)
+	if target == 0 {
+		return
+	}
+	go func() {
+		for i := 0; i < 30; i++ {
+			fg, _, _ := pGetForegroundWindow.Call()
+			if fg == target {
+				time.Sleep(35 * time.Millisecond)
+				simulatePaste()
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 	}()
 }
 
@@ -1817,13 +1871,13 @@ func runTrayApp(cfg Config, cfgPath string) error {
 		uintptr(unsafe.Pointer(clsName)),
 		uintptr(unsafe.Pointer(utf16Ptr("Tolk"))),
 		wsPopup|wsClipChildren,
-		100, 100, 480, 256,
+		100, 100, defaultPopupW, defaultPopupH,
 		0, 0, hInst, 0,
 	)
 	if hwnd == 0 {
 		return err
 	}
-	if rgn, _, _ := pCreateRoundRectRgn.Call(0, 0, 481, 257, 16, 16); rgn != 0 {
+	if rgn, _, _ := pCreateRoundRectRgn.Call(0, 0, defaultPopupW+1, defaultPopupH+1, 16, 16); rgn != 0 {
 		pSetWindowRgn.Call(hwnd, rgn, 1)
 	}
 
@@ -1850,11 +1904,12 @@ func runTrayApp(cfg Config, cfgPath string) error {
 		16, 18, 140, 24,
 		hwnd, 100, hInst, 0,
 	)
+	defLy := computePopupLayout(defaultPopupW, defaultPopupH)
 	editHwnd, _, _ := pCreateWindowExW.Call(
 		0, uintptr(unsafe.Pointer(utf16Ptr("EDIT"))),
 		0,
 		wsChild|wsVisible|wsVScroll|esMultiline|esAutoVScroll,
-		22, 62, 436, 172,
+		uintptr(defLy.Edit.Left), uintptr(defLy.Edit.Top), uintptr(defLy.Edit.Right-defLy.Edit.Left), uintptr(defLy.Edit.Bottom-defLy.Edit.Top),
 		hwnd, 107, hInst, 0,
 	)
 	pSetWindowTheme.Call(editHwnd, uintptr(unsafe.Pointer(utf16Ptr("DarkMode_Explorer"))), 0)

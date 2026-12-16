@@ -170,25 +170,37 @@ func TestUIASelectionSafe(t *testing.T) {
 	if !shouldShowSelectionBadge(false, true, uiaSelectionInfo{TextLikeTarget: true}, uiaSelectionInfo{TextLikeTarget: true}) {
 		t.Fatalf("expected double-click with I-beam on text-like target to show badge")
 	}
+	if !shouldShowSelectionBadge(false, true, uiaSelectionInfo{ControlType: 50032}, uiaSelectionInfo{}) {
+		t.Fatalf("expected double-click with I-beam on browser Window element (Firefox) to show badge")
+	}
+	if shouldShowSelectionBadge(false, false, uiaSelectionInfo{ControlType: 50032}, uiaSelectionInfo{}) {
+		t.Fatalf("expected double-click without I-beam on Window element to suppress badge")
+	}
+	if shouldShowSelectionBadge(false, true, uiaSelectionInfo{NonTextControl: true}, uiaSelectionInfo{}) {
+		t.Fatalf("expected double-click on non-text control to suppress badge even with I-beam")
+	}
 }
 
 func TestPopupLayoutResize(t *testing.T) {
 	def := computePopupLayout(defaultPopupW, defaultPopupH)
-	if def.BtnGo.Left != 164 || def.BtnLang.Left != 228 || def.BtnCopy.Left != 378 {
+	if def.BtnGo.Left != 170 || def.BtnLang.Left != 226 || def.BtnReplace.Left != 364 || def.BtnCopy.Left != 454 {
 		t.Fatalf("unexpected default button layout: %+v", def)
 	}
-	if def.Edit.Right-def.Edit.Left != 436 || def.Edit.Bottom-def.Edit.Top != 172 {
+	if def.Edit.Right-def.Edit.Left != 496 || def.Edit.Bottom-def.Edit.Top != 172 {
 		t.Fatalf("unexpected default edit size: %+v", def)
 	}
 
 	wide := computePopupLayout(800, 500)
-	if wide.BtnCopy.Right != 784 || wide.Edit.Right-wide.Edit.Left != 756 || wide.Edit.Bottom-wide.Edit.Top != 416 {
+	if wide.BtnCopy.Right != 784 || wide.BtnReplace.Right != 706 || wide.Edit.Right-wide.Edit.Left != 756 || wide.Edit.Bottom-wide.Edit.Top != 416 {
 		t.Fatalf("unexpected resized layout: %+v", wide)
 	}
 
 	clamped := computePopupLayout(100, 50)
 	if clamped.W != minPopupW || clamped.H != minPopupH {
 		t.Fatalf("expected min clamp (%dx%d), got (%dx%d)", minPopupW, minPopupH, clamped.W, clamped.H)
+	}
+	if clamped.Header.Right <= clamped.Header.Left || clamped.BtnGo.Left <= clamped.Header.Right {
+		t.Fatalf("expected non-overlapping header and Go button at min size: %+v", clamped)
 	}
 }
 
